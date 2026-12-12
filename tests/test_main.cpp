@@ -96,6 +96,17 @@ void cube_hits() {
     near(rec.t, 2);
     near(rec.normal, u);
 }
+void quad_checker_hit() {
+    const color light(1, 1, 1), dark(0, 0, 0);
+    auto checker = std::make_shared<checker_texture>(1, light, dark);
+    quad floor(point3(0, 0, 0), vec3(1, 0, 0), vec3(0, 0, 1),
+               std::make_shared<lambertian>(checker));
+    hit_record rec;
+    require(floor.hit(ray(point3(0.25, 0.7, 0.25), vec3(0, -0.3, 0)), interval(0, infinity), rec),
+            "Ray missed checker floor");
+    require(rec.p.y() == 0, "Quad hit drifted off the checker plane");
+    near(rec.mat->guide_albedo(rec), light);
+}
 void bounds_and_bvh() {
     aabb bounds(point3(-1, -1, -1), point3(1, 1, 1));
     require(bounds.hit(ray(point3(-3, 1, 0), vec3(1, 0, 0)), interval(0, infinity)),
@@ -334,6 +345,7 @@ int main(int argc, char **argv) {
     std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"sphere entry, exit, and misses", sphere_hits},
         {"translated, rotated, and inside box hits", cube_hits},
+        {"checker texture on a quad", quad_checker_hit},
         {"parallel bounds and BVH agreement", bounds_and_bvh},
         {"finite light visibility and falloff", shadows},
         {"dielectric TIR and material sampling", materials},

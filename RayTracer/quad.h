@@ -23,7 +23,8 @@ class quad : public hittable {
         if (u < 0 || u > 1 || v < 0 || v > 1)
             return false;
         rec.t = t;
-        rec.p = r.at(t);
+        // Keep hits on the surface even when evaluating the ray rounds across a texture boundary.
+        rec.p = corner_ + u * u_ + v * v_;
         rec.u = u;
         rec.v = v;
         rec.mat = mat_;
