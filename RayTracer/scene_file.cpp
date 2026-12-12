@@ -84,6 +84,15 @@ void camera_from(const json &j, camera_settings &v) {
         cross(v.lookfrom - v.lookat, v.vup).length() < 1e-6)
         throw std::invalid_argument("Degenerate scene camera");
 }
+void write_json(const std::filesystem::path &path, const json &j) {
+    if (!path.parent_path().empty())
+        std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path);
+    out << j.dump(2) << '\n';
+    out.close();
+    if (!out)
+        throw std::runtime_error("Could not write scene configuration: " + path.string());
+}
 } // namespace
 scene read_scene_file(const std::filesystem::path &path) {
     if (std::filesystem::file_size(path) > 4 * 1024 * 1024)
@@ -182,6 +191,38 @@ scene read_scene_file(const std::filesystem::path &path) {
         camera_from(j.at("camera"), s.view);
     return s;
 }
+void copy_scene_file(const std::filesystem::path &source, const std::filesystem::path &destination) {
+    auto source_dir = std::filesystem::absolute(source).parent_path();
+    auto destination_dir = std::filesystem::absolute(destination).parent_path();
+    std::ifstream input(source);
+    auto j = json::parse(input);
+    bool rebased = false;
+    // Scene-local OBJ paths must still resolve when the exported JSON moves.
+    if (j.contains("objects")) {
+        for (auto &object : j.at("objects")) {
+            if (object.value("type", "") != "mesh" || !object.contains("path"))
+                continue;
+            std::filesystem::path mesh(object.at("path").get<std::string>());
+            if (mesh.is_relative()) {
+                auto absolute_mesh = std::filesystem::weakly_canonical(source_dir / mesh);
+                auto relative = absolute_mesh.lexically_relative(
+                    std::filesystem::weakly_canonical(destination_dir));
+                auto new_path = relative.empty() ? absolute_mesh : relative;
+                if (mesh != new_path) {
+                    object["path"] = new_path.generic_string();
+                    rebased = true;
+                }
+            }
+        }
+    }
+    if (rebased) {
+        write_json(destination, j);
+    } else {
+        std::filesystem::create_directories(destination_dir);
+        std::filesystem::copy_file(source, destination,
+                                   std::filesystem::copy_options::overwrite_existing);
+    }
+}
 void write_scene_file(const std::filesystem::path &path, const std::string &preset,
                       std::uint64_t seed, const camera_settings &v) {
     json j = {{"schema_version", 1},
@@ -195,10 +236,5 @@ void write_scene_file(const std::filesystem::path &path, const std::string &pres
                 {"aspect_ratio", v.aspect_ratio},
                 {"focus_dist", v.focus_dist},
                 {"defocus_angle", v.defocus_angle}}}};
-    if (!path.parent_path().empty())
-        std::filesystem::create_directories(path.parent_path());
-    std::ofstream out(path);
-    out << j.dump(2) << '\n';
-    if (!out)
-        throw std::runtime_error("Could not write scene configuration");
+    write_json(path, j);
 }

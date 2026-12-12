@@ -125,6 +125,7 @@ void write_png(const std::filesystem::path &path, const frame_snapshot &frame, d
     std::ofstream file(path, std::ios::binary);
     file.write(reinterpret_cast<const char *>(png.data()),
                static_cast<std::streamsize>(png.size()));
+    file.close();
     if (!file)
         throw std::runtime_error("Could not write PNG: " + path.string());
 }
@@ -163,8 +164,9 @@ void write_hdr(const std::filesystem::path &path, const frame_snapshot &frame) {
     auto callback = [](void *context, void *data, int size) {
         static_cast<std::ofstream *>(context)->write(static_cast<char *>(data), size);
     };
-    if (!stbi_write_hdr_to_func(callback, &out, frame.width, frame.height, 3, pixels.data()) ||
-        !out)
+    bool encoded = stbi_write_hdr_to_func(callback, &out, frame.width, frame.height, 3, pixels.data());
+    out.close();
+    if (!encoded || !out)
         throw std::runtime_error("Could not write HDR: " + path.string());
 }
 void write_pfm(const std::filesystem::path &path, const frame_snapshot &frame) {
@@ -178,6 +180,7 @@ void write_pfm(const std::filesystem::path &path, const frame_snapshot &frame) {
             for (int shift = 0; shift < 32; shift += 8)
                 out.put(static_cast<char>((bits >> shift) & 255));
         }
+    out.close();
     if (!out)
         throw std::runtime_error("Could not write PFM: " + path.string());
 }

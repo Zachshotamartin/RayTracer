@@ -133,6 +133,41 @@ with tempfile.TemporaryDirectory(prefix="raytracer tests ") as directory:
     assert metadata['denoised'] and metadata['denoise_seconds'] > 0
     assert metadata == json.loads(denoised.with_suffix('.json').read_text())
     decode_png(denoised)
+    scaled = root / "scaled.png"
+    summary = json.loads(subprocess.check_output([binary, "--headless", "--quiet", "--width", "16",
+                         "--samples", "1", "--output-scale", "2", "--output", str(scaled)], text=True))
+    assert summary == json.loads(scaled.with_suffix(".json").read_text())
+    assert (summary["width"], summary["height"]) == decode_png(scaled)[:2] == (32, 18)
+
+    # A scene and a render commonly share a stem. Preserve the scene, including
+    # when the caller asks for its reproducible configuration in the same run.
+    source = root / "studio.json"
+    config = '{"schema_version":1,"preset":"studio"}'
+    source.write_text(config)
+    for option in ("--scene-file", "--write-scene"):
+        conflict = subprocess.run([binary, "--headless", option, str(source), "--width", "16",
+                                  "--samples", "1", "--output", str(root / "studio.png")],
+                                  capture_output=True, text=True, timeout=10)
+        assert conflict.returncode != 0 and "overwrite the scene" in conflict.stderr
+        assert source.read_text() == config and not (root / "studio.png").exists()
+
+    # Export a scene that references a local OBJ to another directory, then
+    # replay that copy from an unrelated working directory.
+    (root / "triangle.obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    scene = root / "triangle.json"
+    scene.write_text(json.dumps({"schema_version": 1, "name": "triangle",
+        "objects": [{"type": "mesh", "path": "triangle.obj",
+                     "material": {"type": "diffuse", "albedo": [.5, .5, .5]}}],
+        "lights": [{"type": "point", "position": [2, 2, 2], "emission": [2, 2, 2]}]}))
+    copied = root / "copies" / "moved.json"
+    command = [binary, "--headless", "--quiet", "--width", "24", "--samples", "2"]
+    original, replay = root / "original.png", root / "replay.png"
+    subprocess.run([*command, "--scene-file", str(scene), "--write-scene", str(copied),
+                    "--output", str(original)], check=True, stdout=subprocess.DEVNULL, timeout=10)
+    subprocess.run([*command, "--scene-file", str(copied), "--output", str(replay)],
+                   check=True, stdout=subprocess.DEVNULL, timeout=10)
+    assert replay.read_bytes() == original.read_bytes()
+
     mesh = Path(__file__).resolve().parents[1]/'assets/meshes/pedestal.obj'
     metadata = json.loads(subprocess.check_output([binary, '--headless', '--quiet', '--mesh', str(mesh),
                          '--width', '32', '--samples', '2', '--output', str(root/'mesh.png')], text=True))

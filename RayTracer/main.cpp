@@ -246,20 +246,47 @@ std::string report(const options &opts, const frame_snapshot &frame, const rende
            "\n  \"display\": \"aces-fit-srgb\",\n  \"hdr_encoding\": \"linear-no-exposure\"\n}\n";
     return out.str();
 }
-std::filesystem::path save(options &opts, const frame_snapshot &frame, const render_stats &stats,
-                           const frame_snapshot *prediction = nullptr) {
-    auto output =
-        opts.output.empty() ? opts.default_output_directory / (opts.scene + ".png") : opts.output;
+std::filesystem::path output_path(const options &opts) {
+    return opts.output.empty() ? opts.default_output_directory / (opts.scene + ".png") : opts.output;
+}
+bool same_file(const std::filesystem::path &a, const std::filesystem::path &b) {
+    if (a.empty() || b.empty())
+        return false;
+    if (std::filesystem::weakly_canonical(std::filesystem::absolute(a)) ==
+        std::filesystem::weakly_canonical(std::filesystem::absolute(b)))
+        return true;
+    return std::filesystem::exists(a) && std::filesystem::exists(b) &&
+           std::filesystem::equivalent(a, b);
+}
+void validate_export_paths(const options &opts) {
+    auto output = output_path(opts);
+    auto metadata = std::filesystem::path(output).replace_extension(".json");
+    if (same_file(metadata, opts.scene_file) || same_file(metadata, opts.write_scene))
+        throw std::invalid_argument("Render metadata would overwrite the scene configuration: " +
+                                    metadata.string());
+    if (!opts.sequence_directory.empty() &&
+        same_file(std::filesystem::absolute(metadata).parent_path(), opts.sequence_directory))
+        throw std::invalid_argument("Choose an output directory outside the input sequence "
+                                    "directory so render metadata is not read as a scene");
+    if (same_file(output, opts.write_scene) || same_file(opts.raw_output, opts.write_scene))
+        throw std::invalid_argument("Image and scene configuration outputs must differ");
+    if (same_file(output, opts.raw_output))
+        throw std::invalid_argument("Raw and processed outputs must differ");
+    if (!opts.reference_file.empty() &&
+        (same_file(output, opts.reference_file) || same_file(opts.raw_output, opts.reference_file) ||
+         same_file(metadata, std::filesystem::path(opts.reference_file).replace_extension(".json"))))
+        throw std::invalid_argument("Render output would overwrite the reference or its metadata");
+}
+std::string save(options &opts, const frame_snapshot &frame, const render_stats &stats,
+                 const frame_snapshot *prediction = nullptr) {
+    validate_export_paths(opts);
+    auto output = output_path(opts);
     if (frame.samples == 0)
         throw std::runtime_error("No complete sample pass is available to save");
     auto start = std::chrono::steady_clock::now();
     frame_snapshot filtered;
-    if (!opts.raw_output.empty()) {
-        if (std::filesystem::absolute(opts.raw_output).lexically_normal() ==
-            std::filesystem::absolute(output).lexically_normal())
-            throw std::invalid_argument("Raw and processed outputs must differ");
+    if (!opts.raw_output.empty())
         write_image(opts.raw_output, frame, opts.exposure);
-    }
     if (opts.denoise && !prediction)
         filtered = denoise(frame);
     auto processed = std::chrono::steady_clock::now();
@@ -286,10 +313,12 @@ std::filesystem::path save(options &opts, const frame_snapshot &frame, const ren
     auto metadata = output;
     metadata.replace_extension(".json");
     std::ofstream json(metadata);
-    json << report(opts, image, stats);
+    auto summary = report(opts, image, stats);
+    json << summary;
+    json.close();
     if (!json)
         throw std::runtime_error("Could not write metadata: " + metadata.string());
-    return output;
+    return summary;
 }
 } // namespace
 int main(int argc, char **argv) {
@@ -432,8 +461,6 @@ int main(int argc, char **argv) {
                 "Output scale 2 requires headless baseline rendering without a model");
         if (!opts.scene_file.empty() && !opts.mesh.empty())
             throw std::invalid_argument("Choose --scene-file or --mesh");
-        if (!opts.raw_output.empty() && opts.raw_output == opts.output)
-            throw std::invalid_argument("Raw and reconstructed output paths must differ");
         opts.render.collect_features = !opts.feature_directory.empty() || !opts.model.empty();
         opts.render.collect_guides = opts.denoise || !opts.headless || opts.render.collect_features;
         auto content = build_scene(opts);
@@ -442,22 +469,19 @@ int main(int argc, char **argv) {
         opts.render.history_key = history_description(opts);
         opts.neural_supported = content.view.defocus_angle == 0 && !opts.render.caustic_photons &&
                                 !opts.render.transparent_shadows;
+        opts.render.validate(content.view.aspect_ratio);
+        validate_export_paths(opts);
         if (!opts.write_scene.empty()) {
             if (!opts.mesh.empty())
                 throw std::invalid_argument(
                     "Mesh configuration export requires an explicit scene file");
             if (!opts.scene_file.empty()) {
-                if (!opts.write_scene.parent_path().empty())
-                    std::filesystem::create_directories(opts.write_scene.parent_path());
-                if (!opts.write_scene.parent_path().empty())
-                    std::filesystem::create_directories(opts.write_scene.parent_path());
-                std::filesystem::copy_file(opts.scene_file, opts.write_scene,
-                                           std::filesystem::copy_options::overwrite_existing);
+                if (!same_file(opts.scene_file, opts.write_scene))
+                    copy_scene_file(opts.scene_file, opts.write_scene);
             } else
                 write_scene_file(opts.write_scene, opts.scene,
                                  opts.scene_seed.value_or(opts.render.seed), content.view);
         }
-        opts.render.validate(content.view.aspect_ratio);
         std::signal(SIGINT, interrupt_handler);
         std::signal(SIGTERM, interrupt_handler);
         if (opts.headless) {
@@ -528,11 +552,13 @@ int main(int argc, char **argv) {
                             .count();
                 }
                 if (frame.samples > 0)
-                    save(opts, frame, stats, prediction.reconstructed ? &prediction : nullptr);
+                    std::cout << save(opts, frame, stats,
+                                      prediction.reconstructed ? &prediction : nullptr);
+                else
+                    std::cout << report(opts, frame, stats);
                 if (!opts.quiet)
                     std::cerr << "\r" << opts.scene << ": " << frame.samples << " spp in "
                               << stats.seconds << " s\n";
-                std::cout << report(opts, prediction.reconstructed ? prediction : frame, stats);
                 if (interrupted)
                     break;
             }
@@ -579,6 +605,25 @@ int main(int argc, char **argv) {
         auto preview_time = std::chrono::steady_clock::now();
         std::string notice;
         bool quit = false, exported = false, cancelled = false, completion_handled = false;
+        auto save_preview = [&](const frame_snapshot &raw, const render_stats &captured_stats,
+                                const frame_snapshot *processed = nullptr) {
+            try {
+                save(opts, raw, captured_stats, processed);
+            } catch (const std::exception &error) {
+                if (opts.quit_after_render)
+                    throw;
+                notice = "SAVE FAILED - PRESS S TO RETRY";
+                std::cerr << error.what() << '\n';
+                return;
+            }
+            notice = "SAVED IMAGE + JSON";
+            std::cout << "Saved " << output_path(opts) << '\n';
+            if (completion_handled && !cancelled && raw.samples == opts.render.samples) {
+                exported = true;
+                if (opts.quit_after_render && last_sequence_frame(opts))
+                    quit = true;
+            }
+        };
         while (!quit && !interrupted) {
             auto actions = window.poll();
             if (actions.quit)
@@ -682,18 +727,8 @@ int main(int argc, char **argv) {
                     if (opts.neural_active && neural_worker && opts.neural_supported) {
                         save_pending = true;
                         save_target = frame.samples;
-                    } else {
-                        try {
-                            save(opts, frame, stats);
-                            notice = "SAVED IMAGE + JSON";
-                        } catch (const std::exception &error) {
-                            notice = "SAVE FAILED - SEE TERMINAL";
-                            std::cerr << error.what() << '\n';
-                        }
-                        exported = true;
-                        if (opts.quit_after_render && last_sequence_frame(opts))
-                            quit = true;
-                    }
+                    } else
+                        save_preview(frame, stats);
                 }
             }
             if (actions.save) {
@@ -706,14 +741,7 @@ int main(int argc, char **argv) {
                     auto result = session->capture();
                     frame = std::move(result.frame);
                     stats = result.stats;
-                    try {
-                        auto output = save(opts, frame, stats);
-                        notice = "SAVED IMAGE + JSON";
-                        std::cout << "Saved " << output << '\n';
-                    } catch (const std::exception &error) {
-                        notice = "SAVE FAILED - SEE TERMINAL";
-                        std::cerr << error.what() << '\n';
-                    }
+                    save_preview(frame, stats);
                 }
             }
             if (neural_worker) {
@@ -734,19 +762,10 @@ int main(int argc, char **argv) {
                     }
                     neural_preview = std::move(result);
                     if (save_pending && neural_preview->raw.samples >= save_target) {
-                        try {
-                            save(opts, neural_preview->raw, neural_preview->stats,
-                                 neural_preview->frame.reconstructed ? &neural_preview->frame
-                                                                     : nullptr);
-                            notice = "SAVED IMAGE + JSON";
-                        } catch (const std::exception &error) {
-                            notice = "SAVE FAILED - SEE TERMINAL";
-                            std::cerr << error.what() << '\n';
-                        }
+                        save_preview(neural_preview->raw, neural_preview->stats,
+                                     neural_preview->frame.reconstructed ? &neural_preview->frame
+                                                                         : nullptr);
                         save_pending = false;
-                        exported = true;
-                        if (opts.quit_after_render && session->done() && last_sequence_frame(opts))
-                            quit = true;
                     }
                 }
                 if (opts.neural_active && opts.neural_supported &&
